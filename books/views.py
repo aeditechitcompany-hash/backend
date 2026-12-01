@@ -1,8 +1,10 @@
 
 import logging
+from datetime import timedelta
 from io import BytesIO
 
 from django.db.models import F, Prefetch
+from django.utils import timezone
 from django.http import FileResponse
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -13,7 +15,7 @@ from rest_framework.response import Response
 from accounts.permissions import IsCounselor
 from students.models import StudentProfile
 
-from .models import Book, StudentBookAccess
+from .models import Book, StudentBookAccess, BookProgress
 from .serializers import BookSerializer
 
 
@@ -92,6 +94,8 @@ class BookViewSet(viewsets.ModelViewSet):
                 "has_access": True,
                 "access_status": "approved",
                 "book_available": bool(book.pdf),
+                "access_expires_at": None,
+                "offline_access_until": None,
             })
 
         if getattr(user, "role", None) != "student":
@@ -111,14 +115,122 @@ class BookViewSet(viewsets.ModelViewSet):
 
         has_access = bool(access and access.is_valid)
 
+        offline_access_until = None
+
+        if has_access:
+            offline_access_until = timezone.now() + timedelta(days=7)
+
+            if (
+                access.expires_at
+                and access.expires_at < offline_access_until
+            ):
+                offline_access_until = access.expires_at
+
+        access_status = (
+            "expired"
+            if access
+            and access.status == StudentBookAccess.Status.APPROVED
+            and not has_access
+            else access.status if access else "not_purchased"
+        )
+
         return Response({
             "has_access": has_access,
-            "access_status": (
-                access.status if access else "not_purchased"
-            ),
+            "access_status": access_status,
             "book_available": bool(book.pdf),
+            "access_expires_at": (
+                access.expires_at.isoformat()
+                if access and access.expires_at
+                else None
+            ),
+            "offline_access_until": (
+                offline_access_until.isoformat()
+                if offline_access_until
+                else None
+            ),
         })
 
+
+    @action(
+        detail=True,
+        methods=["get", "patch"],
+        url_path="progress",
+        permission_classes=[IsAuthenticated],
+    )
+    def progress(self, request, pk=None):
+        book = self.get_object()
+        user = request.user
+
+        if getattr(user, "role", None) != "student":
+            raise PermissionDenied(
+                "Only students can access reading progress."
+            )
+
+        try:
+            profile = user.student_profile
+        except StudentProfile.DoesNotExist:
+            raise PermissionDenied("Student profile not found.")
+
+        access = StudentBookAccess.objects.filter(
+            student=profile,
+            book=book,
+        ).first()
+
+        if not access or not access.is_valid:
+            raise PermissionDenied(
+                "You do not have active access to this book."
+            )
+
+        if request.method == "GET":
+            progress = BookProgress.objects.filter(
+                student=profile,
+                book=book,
+            ).first()
+
+            return Response({
+                "last_page": progress.last_page if progress else 1,
+                "percentage": (
+                    float(progress.percentage) if progress else 0
+                ),
+            })
+
+        last_page = request.data.get("last_page")
+        percentage = request.data.get("percentage")
+
+        if last_page is None or percentage is None:
+            return Response(
+                {"detail": "last_page and percentage are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            last_page = int(last_page)
+            percentage = float(percentage)
+        except (TypeError, ValueError):
+            return Response(
+                {"detail": "Invalid progress values."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if last_page < 1 or not 0 <= percentage <= 100:
+            return Response(
+                {"detail": "Progress values are out of range."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        progress, _ = BookProgress.objects.update_or_create(
+            student=profile,
+            book=book,
+            defaults={
+                "last_page": last_page,
+                "percentage": percentage,
+            },
+        )
+
+        return Response({
+            "last_page": progress.last_page,
+            "percentage": float(progress.percentage),
+        })
     @action(
         detail=True,
         methods=["get"],
